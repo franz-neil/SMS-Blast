@@ -125,3 +125,5 @@ code.token { background: #f1f3ef; padding: 6px 10px; border-radius: 6px; display
 #toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 100; }
 #toast div { background: #17201c; color: #fff; padding: 10px 16px; border-radius: 8px; margin-top: 8px; box-shadow: 0 4px 14px #0003; }
 #toast div.error { background: var(--bad); }
+
+.credit { position: fixed; right: 14px; bottom: 8px; font-size: 11px; color: #8a938e; z-index: 40; pointer-events: none; }
