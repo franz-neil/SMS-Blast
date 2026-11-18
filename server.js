@@ -643,9 +643,10 @@ async function handler(req, res) {
 }
 
 const server = http.createServer(handler);
-server.listen(PORT, () => {
+if (!process.env.VERCEL) server.listen(PORT, () => {
   console.log(`SMS Blast running at http://localhost:${PORT}`);
   initDb().then(async () => {
     if ((await get('SELECT COUNT(*) c FROM users')).c === 0) console.log('First run: open the site to create the admin account.');
   }).catch((e) => console.error('Database error:', e.message));
 });
+export default handler;
