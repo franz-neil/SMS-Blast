@@ -649,3 +649,5 @@ server.listen(PORT, () => {
     if ((await get('SELECT COUNT(*) c FROM users')).c === 0) console.log('First run: open the site to create the admin account.');
   }).catch((e) => console.error('Database error:', e.message));
 });
+
+export default server;
