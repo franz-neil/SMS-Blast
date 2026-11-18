@@ -1,0 +1,14 @@
+{
+  "name": "sms-blast-server",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "description": "SMS blast website that sends through Android phones' SIM cards",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server.js"
+  },
+  "dependencies": {
+    "@libsql/client": ">=0.14.0"
+  }
+}
