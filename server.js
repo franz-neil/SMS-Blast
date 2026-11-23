@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { initDb, get, all, run, batch, now, loadSettings, getSetting, setSetting, normPhone, isValidPhone, startOfToday, todayKey, rebuildLineTotals, TZ } from './db.js';
+import { initDb, get, all, run, insertId, batch, now, loadSettings, getSetting, setSetting, normPhone, isValidPhone, startOfToday, todayKey, rebuildLineTotals, TZ } from './db.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -181,7 +181,7 @@ function contactStmts(lineId, rows, phoneColumn, nameColumn, groupId, existing) 
       if (!seen.has(n)) added++;
     }
     seen.add(n);
-    if (groupId) stmts.push(['INSERT OR IGNORE INTO group_members(group_id,contact_id) SELECT ?, id FROM contacts WHERE line_id=? AND phone_norm=?', [groupId, lineId, n]]);
+    if (groupId) stmts.push(['INSERT OR IGNORE INTO group_members(group_id,contact_id) SELECT CAST(? AS BIGINT), id FROM contacts WHERE line_id=? AND phone_norm=?', [groupId, lineId, n]]);
   }
   return { stmts, added, updated, invalid };
 }
@@ -248,8 +248,8 @@ route('GET', '/api/devices', async (req) => {
 });
 route('POST', '/api/devices', async (req, res, p, body) => {
   await requireAdmin(req); if (!body.name) bad('Name required');
-  const r = await run('INSERT INTO devices(name,token,created_at) VALUES(?,?,?)', body.name.trim(), token(18), now());
-  return get('SELECT * FROM devices WHERE id=?', r.lastInsertRowid);
+  const id = await insertId('INSERT INTO devices(name,token,created_at) VALUES(?,?,?)', body.name.trim(), token(18), now());
+  return get('SELECT * FROM devices WHERE id=?', id);
 });
 route('POST', '/api/devices/:id/resync', async (req, res, p) => { await requireAdmin(req); await run('UPDATE devices SET resync_requested=1 WHERE id=?', p.id); return { ok: true }; });
 route('DELETE', '/api/devices/:id', async (req, res, p) => {
@@ -272,7 +272,7 @@ route('POST', '/api/lines', async (req, res, p, body) => {
   await batch([
     ['INSERT INTO lines(phone_number,label,device_id,sub_id,delay_sec,daily_cap,created_at) VALUES(?,?,?,?,?,?,?)',
       [phone, body.label || '', body.device_id || null, body.sub_id ?? null, Number(body.delay_sec ?? 8), Number(body.daily_cap ?? 200), now()]],
-    ["INSERT INTO users(username,password_hash,role,line_id,created_at) VALUES(?,?,'line',last_insert_rowid(),?)", [phone, hashPw(body.password), now()]],
+    ["INSERT INTO users(username,password_hash,role,line_id,created_at) VALUES(?,?,'line',(SELECT id FROM lines WHERE phone_number=?),?)", [phone, hashPw(body.password), phone, now()]],
   ]);
   await reassignMessages(body.device_id);
   return lineStats(await get('SELECT * FROM lines WHERE phone_number=?', phone));
@@ -340,8 +340,8 @@ route('POST', '/api/send', async (req, res, p, body) => {
   if (!isValidPhone(body.to)) bad('Invalid phone number');
   if (!String(body.body || '').trim()) bad('Message is empty');
   const [sql, args] = outgoingStmt({ line, to: body.to, body: String(body.body), source: 'web' });
-  const r = await run(sql, ...args);
-  return get('SELECT * FROM messages WHERE id=?', r.lastInsertRowid);
+  const id = await insertId(sql, ...args);
+  return get('SELECT * FROM messages WHERE id=?', id);
 });
 route('POST', '/api/messages/:id/retry', async (req, res, p) => {
   const u = await requireUser(req);
@@ -361,8 +361,8 @@ route('GET', '/api/groups', async (req, res, p, body, url) => {
 });
 route('POST', '/api/groups', async (req, res, p, body) => {
   const u = await requireUser(req); const line = await lineFor(u, body.lineId); if (!body.name) bad('Group name required');
-  const r = await run('INSERT INTO groups(line_id,name,created_at) VALUES(?,?,?)', line.id, body.name.trim(), now());
-  return get('SELECT * FROM groups WHERE id=?', r.lastInsertRowid);
+  const id = await insertId('INSERT INTO groups(line_id,name,created_at) VALUES(?,?,?)', line.id, body.name.trim(), now());
+  return get('SELECT * FROM groups WHERE id=?', id);
 });
 async function getGroup(u, id) { const g = await get('SELECT * FROM groups WHERE id=?', id); if (!g) throw new HttpError(404, 'Not found'); await lineFor(u, g.line_id); return g; }
 route('DELETE', '/api/groups/:id', async (req, res, p) => {
@@ -373,7 +373,7 @@ route('DELETE', '/api/groups/:id', async (req, res, p) => {
 route('POST', '/api/groups/:id/members', async (req, res, p, body) => {
   const u = await requireUser(req); const g = await getGroup(u, p.id);
   const stmts = [];
-  for (const cid of body.add || []) stmts.push(['INSERT OR IGNORE INTO group_members(group_id,contact_id) SELECT ?, id FROM contacts WHERE id=? AND line_id=?', [g.id, cid, g.line_id]]);
+  for (const cid of body.add || []) stmts.push(['INSERT OR IGNORE INTO group_members(group_id,contact_id) SELECT CAST(? AS BIGINT), id FROM contacts WHERE id=? AND line_id=?', [g.id, cid, g.line_id]]);
   for (const cid of body.remove || []) stmts.push(['DELETE FROM group_members WHERE group_id=? AND contact_id=?', [g.id, cid]]);
   if (stmts.length) await batch(stmts);
   return { ok: true };
@@ -386,7 +386,7 @@ route('GET', '/api/contacts', async (req, res, p, body, url) => {
   if (gid) { sql += ' JOIN group_members gm2 ON gm2.contact_id=c.id AND gm2.group_id=?'; args.push(gid); }
   sql += ' WHERE c.line_id=?'; args.push(line.id);
   if (s) { sql += ' AND (c.name LIKE ? OR c.phone LIKE ? OR c.attrs LIKE ?)'; args.push(`%${s}%`, `%${s}%`, `%${s}%`); }
-  sql += ' ORDER BY c.name COLLATE NOCASE, c.phone LIMIT 5000';
+  sql += " ORDER BY LOWER(COALESCE(c.name,'')), c.phone LIMIT 5000";
   return (await all(sql, ...args)).map((c) => ({ ...c, attrs: JSON.parse(c.attrs || '{}') }));
 });
 route('POST', '/api/contacts', async (req, res, p, body) => {
@@ -412,7 +412,7 @@ route('POST', '/api/contacts/import', async (req, res, p, body) => {
   const u = await requireUser(req); const line = await lineFor(u, body.lineId);
   if (!Array.isArray(body.rows) || !body.phoneColumn) bad('Rows and phone column are required');
   let groupId = body.groupId || null;
-  if (!groupId && body.newGroupName) groupId = (await run('INSERT INTO groups(line_id,name,created_at) VALUES(?,?,?)', line.id, body.newGroupName.trim(), now())).lastInsertRowid;
+  if (!groupId && body.newGroupName) groupId = await insertId('INSERT INTO groups(line_id,name,created_at) VALUES(?,?,?)', line.id, body.newGroupName.trim(), now());
   const r = contactStmts(line.id, body.rows, body.phoneColumn, body.nameColumn || null, groupId, await contactMap(line.id));
   await batch(r.stmts);
   return { added: r.added, updated: r.updated, invalid: r.invalid, groupId };
@@ -431,13 +431,13 @@ route('POST', '/api/blasts', async (req, res, p, body) => {
   if (!recipients.length) bad('No valid recipients');
   const sched = body.scheduledAt ? Number(body.scheduledAt) : null;
   // Create the blast paused, add its messages, then switch it on, so the phone never sees a half-written blast.
-  const bid = (await run('INSERT INTO blasts(line_id,name,template,scheduled_at,status,total,created_by,created_at) VALUES(?,?,?,?,?,?,?,?)',
-    line.id, (body.name || '').trim() || `Blast ${fmtTime(now())}`, body.template, sched, 'paused', recipients.length, u.username, now())).lastInsertRowid;
+  const bid = await insertId('INSERT INTO blasts(line_id,name,template,scheduled_at,status,total,created_by,created_at) VALUES(?,?,?,?,?,?,?,?)',
+    line.id, (body.name || '').trim() || `Blast ${fmtTime(now())}`, body.template, sched, 'paused', recipients.length, u.username, now());
   try {
     const stmts = recipients.map((r) => outgoingStmt({ line, to: r.phone, body: render(body.template, r.vars), blastId: bid, contactName: r.vars.name || null, scheduledAt: sched, source: 'blast' }));
     await batch(stmts);
     if (body.saveToGroupName && Array.isArray(body.rows) && body.phoneColumn) {
-      const gid = (await run('INSERT INTO groups(line_id,name,created_at) VALUES(?,?,?)', line.id, body.saveToGroupName.trim(), now())).lastInsertRowid;
+      const gid = await insertId('INSERT INTO groups(line_id,name,created_at) VALUES(?,?,?)', line.id, body.saveToGroupName.trim(), now());
       await batch(contactStmts(line.id, body.rows, body.phoneColumn, body.nameColumn || null, gid, await contactMap(line.id)).stmts);
     }
     await run("UPDATE blasts SET status='scheduled' WHERE id=?", bid);
@@ -497,7 +497,7 @@ route('POST', '/api/device/hello', async (req, res, p, body) => {
   const stmts = [['UPDATE devices SET app_version=?, model=? WHERE id=?', [body.appVersion || null, body.model || null, d.id]]];
   if (Array.isArray(body.sims)) {
     stmts.push(['DELETE FROM device_sims WHERE device_id=?', [d.id]]);
-    for (const s of body.sims) stmts.push(['INSERT OR REPLACE INTO device_sims(device_id,sub_id,slot,carrier,number,updated_at) VALUES(?,?,?,?,?,?)', [d.id, Number(s.subId), s.slot ?? null, s.carrier || null, s.number || null, now()]]);
+    for (const s of body.sims) stmts.push(['INSERT INTO device_sims(device_id,sub_id,slot,carrier,number,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(device_id, sub_id) DO UPDATE SET slot=excluded.slot, carrier=excluded.carrier, number=excluded.number, updated_at=excluded.updated_at', [d.id, Number(s.subId), s.slot ?? null, s.carrier || null, s.number || null, now()]]);
   }
   await batch(stmts);
   return { ok: true, deviceName: d.name, lines: await all('SELECT phone_number, sub_id FROM lines WHERE device_id=?', d.id), resync: !!d.resync_requested, pollMs: POLL_IDLE_MS };
@@ -552,7 +552,7 @@ route('POST', '/api/device/status', async (req, res, p, body) => {
     if (!body.ok) {
       const stmts = [["UPDATE messages SET status='failed', error=? WHERE id=?", [body.error || 'Send failed', m.id]]];
       // it never left the phone, so it shouldn't use up today's limit
-      if (m.status !== 'failed' && m.dispatched_at && m.dispatched_at >= startOfToday()) stmts.push(['UPDATE lines SET sent_day_n=MAX(0, sent_day_n-1) WHERE id=? AND sent_day=?', [m.line_id, todayKey()]]);
+      if (m.status !== 'failed' && m.dispatched_at && m.dispatched_at >= startOfToday()) stmts.push(['UPDATE lines SET sent_day_n=CASE WHEN sent_day_n>0 THEN sent_day_n-1 ELSE 0 END WHERE id=? AND sent_day=?', [m.line_id, todayKey()]]);
       await batch(stmts);
     } else if (m.status !== 'failed') {
       const parts = Number(body.parts || 1); const ok = m.parts_ok + 1;
