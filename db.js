@@ -138,6 +138,128 @@ CREATE TRIGGER IF NOT EXISTS trg_msg_del AFTER DELETE ON messages WHEN OLD.line_
 BEGIN UPDATE lines SET rev = rev + 1 WHERE id = OLD.line_id; END;
 `;
 
+// ---------- running totals (v1.3) ----------
+// Turso bills by rows read, so instead of re-counting thousands of messages every few seconds,
+// triggers keep totals up to date as messages change: per line (queued, unread, conversations)
+// and per blast (queued, sending, sent, delivered, failed, cancelled, replied).
+const COUNTER_COLUMNS = {
+  lines: ['queued_n INTEGER NOT NULL DEFAULT 0', 'unread_n INTEGER NOT NULL DEFAULT 0', 'sent_day TEXT', 'sent_day_n INTEGER NOT NULL DEFAULT 0'],
+  blasts: ['n_queued INTEGER NOT NULL DEFAULT 0', 'n_sending INTEGER NOT NULL DEFAULT 0', 'n_sent INTEGER NOT NULL DEFAULT 0', 'n_delivered INTEGER NOT NULL DEFAULT 0',
+    'n_failed INTEGER NOT NULL DEFAULT 0', 'n_cancelled INTEGER NOT NULL DEFAULT 0', 'n_replied INTEGER NOT NULL DEFAULT 0'],
+  messages: ['reply_body TEXT', 'reply_at INTEGER'],
+};
+const UNREAD = (r) => `(${r}.direction='in' AND ${r}.is_read=0)`;
+const BLAST_DELTA = (sign, r) => ['queued', 'sending', 'sent', 'delivered', 'failed', 'cancelled']
+  .map((st) => `n_${st}=n_${st}${sign}(${r}.status='${st}')`).join(', ') + `, n_replied=n_replied${sign}(${r}.reply_at IS NOT NULL)`;
+const THREAD_UPSERT = (r, extraWhere = '') => `
+  INSERT INTO threads(line_id,address_norm,address,last_id,last_time,unread,total)
+  SELECT ${r}.line_id, ${r}.address_norm, ${r}.address, ${r}.id, ${r}.msg_time, ${UNREAD(r)}, 1 WHERE ${r}.line_id IS NOT NULL ${extraWhere}
+  ON CONFLICT(line_id,address_norm) DO UPDATE SET total=total+1, unread=unread+excluded.unread,
+    last_id=CASE WHEN excluded.last_time>=last_time THEN excluded.last_id ELSE last_id END,
+    address=CASE WHEN excluded.last_time>=last_time THEN excluded.address ELSE address END,
+    last_time=MAX(last_time, excluded.last_time);`;
+const MOVED = `(OLD.line_id IS NOT NEW.line_id OR OLD.address_norm IS NOT NEW.address_norm)`;
+
+const SCHEMA_3 = `
+CREATE TABLE IF NOT EXISTS threads (
+  line_id INTEGER NOT NULL,
+  address_norm TEXT NOT NULL,
+  address TEXT,
+  last_id INTEGER,
+  last_time INTEGER,
+  unread INTEGER NOT NULL DEFAULT 0,
+  total INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (line_id, address_norm)
+);
+CREATE INDEX IF NOT EXISTS ix_threads_recent ON threads(line_id, last_time);
+CREATE INDEX IF NOT EXISTS ix_msg_blast_status ON messages(blast_id, status, id);
+CREATE INDEX IF NOT EXISTS ix_msg_manual_queue ON messages(line_id, status, blast_id, id);
+CREATE INDEX IF NOT EXISTS ix_blasts_line ON blasts(line_id, status);
+
+CREATE TRIGGER IF NOT EXISTS trg_cnt_ins AFTER INSERT ON messages BEGIN
+  UPDATE lines SET queued_n=queued_n+(NEW.status='queued'), unread_n=unread_n+${UNREAD('NEW')}
+    WHERE id=NEW.line_id AND (NEW.status='queued' OR ${UNREAD('NEW')});
+  UPDATE blasts SET ${BLAST_DELTA('+', 'NEW')} WHERE id=NEW.blast_id;
+  ${THREAD_UPSERT('NEW')}
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_cnt_upd AFTER UPDATE OF status, is_read, line_id, blast_id, msg_time, reply_at, address_norm ON messages BEGIN
+  -- line totals: same line
+  UPDATE lines SET queued_n=queued_n+(NEW.status='queued')-(OLD.status='queued'), unread_n=unread_n+${UNREAD('NEW')}-${UNREAD('OLD')}
+    WHERE id=NEW.line_id AND OLD.line_id IS NEW.line_id
+      AND ((NEW.status='queued')<>(OLD.status='queued') OR ${UNREAD('NEW')}<>${UNREAD('OLD')});
+  -- line totals: moved to another line
+  UPDATE lines SET queued_n=queued_n-(OLD.status='queued'), unread_n=unread_n-${UNREAD('OLD')} WHERE id=OLD.line_id AND OLD.line_id IS NOT NEW.line_id;
+  UPDATE lines SET queued_n=queued_n+(NEW.status='queued'), unread_n=unread_n+${UNREAD('NEW')} WHERE id=NEW.line_id AND OLD.line_id IS NOT NEW.line_id;
+  -- blast totals
+  UPDATE blasts SET ${BLAST_DELTA('-', 'OLD')} WHERE id=OLD.blast_id
+    AND (OLD.blast_id IS NOT NEW.blast_id OR OLD.status IS NOT NEW.status OR (OLD.reply_at IS NULL)<>(NEW.reply_at IS NULL));
+  UPDATE blasts SET ${BLAST_DELTA('+', 'NEW')} WHERE id=NEW.blast_id
+    AND (OLD.blast_id IS NOT NEW.blast_id OR OLD.status IS NOT NEW.status OR (OLD.reply_at IS NULL)<>(NEW.reply_at IS NULL));
+  -- conversation list: same conversation
+  UPDATE threads SET unread=unread+${UNREAD('NEW')}-${UNREAD('OLD')},
+      last_id=CASE WHEN NEW.msg_time>=last_time THEN NEW.id ELSE last_id END, last_time=MAX(last_time, NEW.msg_time)
+    WHERE line_id=NEW.line_id AND address_norm=NEW.address_norm AND NOT ${MOVED}
+      AND (OLD.is_read IS NOT NEW.is_read OR OLD.msg_time IS NOT NEW.msg_time);
+  -- conversation list: moved to another line/number
+  UPDATE threads SET total=total-1, unread=unread-${UNREAD('OLD')} WHERE line_id=OLD.line_id AND address_norm=OLD.address_norm AND ${MOVED};
+  DELETE FROM threads WHERE line_id=OLD.line_id AND address_norm=OLD.address_norm AND total<=0 AND ${MOVED};
+  ${THREAD_UPSERT('NEW', `AND ${MOVED}`)}
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_cnt_del AFTER DELETE ON messages BEGIN
+  UPDATE lines SET queued_n=queued_n-(OLD.status='queued'), unread_n=unread_n-${UNREAD('OLD')}
+    WHERE id=OLD.line_id AND (OLD.status='queued' OR ${UNREAD('OLD')});
+  UPDATE blasts SET ${BLAST_DELTA('-', 'OLD')} WHERE id=OLD.blast_id;
+  UPDATE threads SET total=total-1, unread=unread-${UNREAD('OLD')} WHERE line_id=OLD.line_id AND address_norm=OLD.address_norm;
+  DELETE FROM threads WHERE line_id=OLD.line_id AND address_norm=OLD.address_norm AND total<=0;
+END;
+`;
+
+const REBUILD_THREADS = (where) => [
+  `DELETE FROM threads WHERE ${where.replace(/\bline_id\b/g, 'threads.line_id')}`,
+  `INSERT INTO threads(line_id,address_norm,address,last_id,last_time,unread,total)
+   SELECT m.line_id, m.address_norm, m.address, m.id, t.lt, t.un, t.tot
+   FROM (SELECT line_id, address_norm, MAX(id) mid, MAX(msg_time) lt, COUNT(*) tot,
+                SUM(CASE WHEN direction='in' AND is_read=0 THEN 1 ELSE 0 END) un
+         FROM messages WHERE line_id IS NOT NULL AND ${where} GROUP BY line_id, address_norm) t
+   JOIN messages m ON m.id=t.mid`,
+  `UPDATE lines SET queued_n=(SELECT COUNT(*) FROM messages x WHERE x.line_id=lines.id AND x.status='queued'),
+      unread_n=(SELECT COUNT(*) FROM messages x WHERE x.line_id=lines.id AND x.direction='in' AND x.is_read=0)
+   WHERE ${where.replace(/\bline_id\b/g, 'lines.id')}`,
+];
+/** Recount totals for some lines from scratch (used after messages move between lines). */
+export async function rebuildLineTotals(lineIds) {
+  const ids = [...new Set(lineIds.filter((x) => x != null).map(Number))];
+  if (!ids.length) return;
+  const where = `line_id IN (${ids.join(',')})`;
+  await impl.batch(REBUILD_THREADS(where).map((sql) => [sql, []]));
+}
+
+async function migrateCounters() {
+  for (const [table, cols] of Object.entries(COUNTER_COLUMNS)) {
+    const have = new Set((await impl.all(`PRAGMA table_info(${table})`)).map((c) => c.name));
+    for (const def of cols) { const name = def.split(' ')[0]; if (!have.has(name)) await impl.exec(`ALTER TABLE ${table} ADD COLUMN ${def}`); }
+  }
+  await impl.exec(SCHEMA_3);
+  const done = await impl.get("SELECT value FROM settings WHERE key='counters_v1'");
+  if (done) return;
+  // One-time fill of the totals from existing data (reads everything once).
+  const day = todayKey(); const start = startOfToday();
+  await impl.batch([
+    [`UPDATE messages SET
+        reply_at=(SELECT r.msg_time FROM messages r WHERE r.line_id=messages.line_id AND r.direction='in' AND r.address_norm=messages.address_norm AND r.msg_time>=COALESCE(messages.sent_at,messages.dispatched_at,messages.created_at) ORDER BY r.msg_time LIMIT 1),
+        reply_body=(SELECT r.body FROM messages r WHERE r.line_id=messages.line_id AND r.direction='in' AND r.address_norm=messages.address_norm AND r.msg_time>=COALESCE(messages.sent_at,messages.dispatched_at,messages.created_at) ORDER BY r.msg_time LIMIT 1)
+      WHERE blast_id IS NOT NULL AND direction='out' AND reply_at IS NULL`, []],
+    ...REBUILD_THREADS('1=1').map((sql) => [sql, []]),
+    [`UPDATE blasts SET ${['queued', 'sending', 'sent', 'delivered', 'failed', 'cancelled'].map((st) => `n_${st}=(SELECT COUNT(*) FROM messages x WHERE x.blast_id=blasts.id AND x.status='${st}')`).join(', ')},
+        n_replied=(SELECT COUNT(*) FROM messages x WHERE x.blast_id=blasts.id AND x.reply_at IS NOT NULL)`, []],
+    [`UPDATE lines SET sent_day=?, sent_day_n=(SELECT COUNT(*) FROM messages x WHERE x.line_id=lines.id AND x.direction='out' AND x.dispatched_at>=? AND x.status<>'failed')`, [day, start]],
+    ["INSERT OR REPLACE INTO settings(key,value) VALUES('counters_v1', ?)", [String(Date.now())]],
+  ]);
+  console.log('Database: running totals set up');
+}
+
 async function makeTurso(url, authToken) {
   let createClient;
   try { ({ createClient } = await import('@libsql/client')); }
@@ -187,6 +309,7 @@ export function initDb() {
     const cols = await impl.all('PRAGMA table_info(lines)');
     if (!cols.some((c) => c.name === 'rev')) await impl.exec('ALTER TABLE lines ADD COLUMN rev INTEGER NOT NULL DEFAULT 0');
     await impl.exec(SCHEMA_2);
+    await migrateCounters();
     if (impl.kind === 'turso') await impl.exec('PRAGMA foreign_keys = ON');
     console.log(`Database: ${impl.kind === 'turso' ? 'Turso (' + url.replace(/\?.*/, '') + ')' : 'local file'}`);
   })().catch((e) => { readyPromise = null; throw e; });
@@ -248,4 +371,8 @@ export function startOfToday() {
   const localAsUtc = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second);
   const offset = localAsUtc - Math.floor(t / 1000) * 1000;
   return Date.UTC(+p.year, +p.month - 1, +p.day) - offset;
+}
+/** Today's date in the app's time zone, e.g. "2026-11-23" (the daily cap resets when this changes). */
+export function todayKey() {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 }

@@ -381,11 +381,12 @@ async function viewBlasts() {
   await load(); watchLine(() => load().catch(() => {}));
 }
 async function viewBlast(id) {
-  const v = shell('blasts'); let filter = '';
+  const v = shell('blasts'); let filter = '', page = 0;
   const load = async () => {
-    const b = await api('GET', `/api/blasts/${id}`); const c = b.counts;
+    const b = await api('GET', `/api/blasts/${id}?status=${encodeURIComponent(filter)}&page=${page}`); const c = b.counts;
     const sent = (c.sent || 0) + (c.delivered || 0);
-    const rows = b.recipients.filter((r) => !filter || (filter === 'replied' ? r.reply : r.status === filter));
+    const rows = b.recipients;
+    const first = b.page * b.pageSize;
     v.innerHTML = `<a href="#/blasts" class="small">← All blasts</a>
       <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px"><h1>${esc(b.name)} ${pill(b.status)}</h1>
         <div style="display:flex;gap:6px">
@@ -409,15 +410,20 @@ async function viewBlast(id) {
         <div><h3>Details</h3><div class="small">Created ${fmtFull(b.created_at)} by ${esc(b.created_by)}<br>${b.scheduled_at ? 'Scheduled for ' + fmtFull(b.scheduled_at) + '<br>' : ''}${b.completed_at ? 'Finished ' + fmtFull(b.completed_at) : ''}</div>
         <p class="small muted">*Delivered needs delivery reports from the carrier; some networks don't send them, so "sent" may be the final status.</p></div></div></div>
       <div class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><h2 style="margin:0">Recipients</h2>
-        <select id="flt" style="width:auto"><option value="">All (${b.recipients.length})</option>${['queued', 'sending', 'sent', 'delivered', 'failed', 'cancelled'].filter((s) => c[s]).map((s) => `<option value="${s}" ${filter === s ? 'selected' : ''}>${s} (${c[s]})</option>`).join('')}<option value="replied" ${filter === 'replied' ? 'selected' : ''}>replied (${b.replied})</option></select></div>
+        <select id="flt" style="width:auto"><option value="">All (${b.total})</option>${['queued', 'sending', 'sent', 'delivered', 'failed', 'cancelled'].filter((s) => c[s]).map((s) => `<option value="${s}" ${filter === s ? 'selected' : ''}>${s} (${c[s]})</option>`).join('')}<option value="replied" ${filter === 'replied' ? 'selected' : ''}>replied (${b.replied})</option></select></div>
         <div class="tablewrap"><table><tr><th>Number</th><th>Name</th><th>Status</th><th>Sent</th><th>Delivered</th><th>Reply</th></tr>
         ${rows.map((r) => `<tr class="click" data-a="${esc(r.address_norm)}"><td>${esc(r.address)}</td><td>${esc(r.contact_name)}</td><td>${pill(r.status)}${r.error ? `<div class="small" style="color:var(--bad)">${esc(r.error)}</div>` : ''}</td>
-          <td class="small">${fmtFull(r.sent_at)}</td><td class="small">${fmtFull(r.delivered_at)}</td><td class="small">${r.reply ? esc(r.reply) + `<div class="muted">${fmtFull(r.reply_at)}</div>` : ''}</td></tr>`).join('')}</table></div></div>`;
+          <td class="small">${fmtFull(r.sent_at)}</td><td class="small">${fmtFull(r.delivered_at)}</td><td class="small">${r.reply ? esc(r.reply) + `<div class="muted">${fmtFull(r.reply_at)}</div>` : ''}</td></tr>`).join('')}</table>
+        ${rows.length ? '' : '<div class="empty" style="padding:24px">No recipients here</div>'}</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px"><span class="small muted">${rows.length ? `Showing ${first + 1}–${first + rows.length}` : ''}</span>
+          <span style="display:flex;gap:6px"><button class="small" id="prevPg" ${b.page > 0 ? '' : 'disabled'}>← Previous</button><button class="small" id="nextPg" ${b.hasMore ? '' : 'disabled'}>Next →</button></span></div></div>`;
     $$('[data-a]', v).forEach((btn) => {
       if (btn.tagName === 'TR') btn.onclick = () => (location.hash = '#/inbox/' + encodeURIComponent(btn.dataset.a));
       else btn.onclick = async () => { if (btn.dataset.a === 'cancel' && !confirm('Cancel all unsent messages in this blast?')) return; try { await api('POST', `/api/blasts/${id}/${btn.dataset.a}`); load(); } catch (e) { fail(e); } };
     });
-    $('#flt').onchange = (e) => { filter = e.target.value; load(); };
+    $('#flt').onchange = (e) => { filter = e.target.value; page = 0; load(); };
+    $('#prevPg').onclick = () => { page = Math.max(0, page - 1); load(); };
+    $('#nextPg').onclick = () => { page += 1; load(); };
     return b;
   };
   const b = await load();

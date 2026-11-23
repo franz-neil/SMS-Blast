@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { initDb, get, all, run, batch, now, loadSettings, getSetting, setSetting, normPhone, isValidPhone, startOfToday, TZ } from './db.js';
+import { initDb, get, all, run, batch, now, loadSettings, getSetting, setSetting, normPhone, isValidPhone, startOfToday, todayKey, rebuildLineTotals, TZ } from './db.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -90,16 +90,14 @@ async function requireDevice(req) {
 // ---------- line / device stats ----------
 async function lineStats(line) {
   const dev = line.device_id ? await get('SELECT id,name,last_seen FROM devices WHERE id=?', line.device_id) : null;
-  const sentToday = (await get("SELECT COUNT(*) c FROM messages WHERE line_id=? AND direction='out' AND dispatched_at>=?", line.id, startOfToday())).c;
-  const queued = (await get("SELECT COUNT(*) c FROM messages WHERE line_id=? AND status='queued'", line.id)).c;
-  const unread = (await get("SELECT COUNT(*) c FROM messages WHERE line_id=? AND status='received' AND is_read=0", line.id)).c;
   return {
     id: line.id, phone_number: line.phone_number, label: line.label, device_id: line.device_id, sub_id: line.sub_id,
     delay_sec: line.delay_sec, daily_cap: line.daily_cap, paused: !!line.paused, rev: line.rev || 0,
     device_name: dev?.name || null, device_online: !!(dev && dev.last_seen && now() - dev.last_seen < DEVICE_ONLINE_MS), device_last_seen: dev?.last_seen || null,
-    sent_today: sentToday, queued, unread,
+    sent_today: sentToday(line), queued: line.queued_n || 0, unread: line.unread_n || 0,
   };
 }
+const sentToday = (line) => (line.sent_day === todayKey() ? line.sent_day_n || 0 : 0);
 
 // Attach phone-synced messages to the right line once a line is (re)assigned to a device SIM.
 async function reassignMessages(deviceId) {
@@ -109,15 +107,15 @@ async function reassignMessages(deviceId) {
   const stmts = lines.filter((l) => l.sub_id != null).map((l) => ['UPDATE messages SET line_id=? WHERE device_id=? AND sub_id=? AND (line_id IS NULL OR line_id<>?)', [l.id, deviceId, l.sub_id, l.id]]);
   const subs = lines.map((l) => l.sub_id).filter((s) => s != null);
   stmts.push([`UPDATE messages SET line_id=? WHERE device_id=? AND (line_id IS NULL OR line_id<>?) AND (sub_id IS NULL${subs.length ? ` OR sub_id NOT IN (${placeholders(subs)})` : ''})`, [lines[0].id, deviceId, lines[0].id, ...subs]]);
-  await batch(stmts);
+  const moved = (await batch(stmts)).reduce((n, r) => n + r.changes, 0);
+  if (moved) await rebuildLineTotals(lines.map((l) => l.id));
 }
 
 async function refreshBlastStatus(blastId) {
   if (!blastId) return;
-  const b = await get('SELECT status FROM blasts WHERE id=?', blastId);
+  const b = await get('SELECT status, n_queued, n_sending FROM blasts WHERE id=?', blastId);
   if (!b || !['scheduled', 'sending'].includes(b.status)) return;
-  const pending = (await get("SELECT COUNT(*) c FROM messages WHERE blast_id=? AND status IN ('queued','sending')", blastId)).c;
-  if (pending === 0) await run("UPDATE blasts SET status='completed', completed_at=? WHERE id=?", now(), blastId);
+  if (b.n_queued + b.n_sending <= 0) await run("UPDATE blasts SET status='completed', completed_at=? WHERE id=? AND status IN ('scheduled','sending')", now(), blastId);
 }
 
 function outgoingStmt({ line, to, body, blastId = null, contactName = null, scheduledAt = null, source }) {
@@ -245,7 +243,7 @@ route('GET', '/api/devices', async (req) => {
   await requireAdmin(req);
   const devices = await all('SELECT * FROM devices ORDER BY id');
   const sims = await all('SELECT * FROM device_sims ORDER BY slot');
-  const counts = new Map((await all('SELECT device_id, COUNT(*) c FROM messages WHERE device_id IS NOT NULL GROUP BY device_id')).map((r) => [r.device_id, r.c]));
+  const counts = new Map((await all('SELECT l.device_id, SUM(t.total) c FROM threads t JOIN lines l ON l.id=t.line_id WHERE l.device_id IS NOT NULL GROUP BY l.device_id')).map((r) => [r.device_id, r.c]));
   return devices.map((d) => ({ ...d, online: !!(d.last_seen && now() - d.last_seen < DEVICE_ONLINE_MS), sims: sims.filter((s) => s.device_id === d.id), messages: counts.get(d.id) || 0 }));
 });
 route('POST', '/api/devices', async (req, res, p, body) => {
@@ -305,6 +303,7 @@ route('DELETE', '/api/lines/:id', async (req, res, p) => {
     ['DELETE FROM groups WHERE line_id=?', [id]],
     ['DELETE FROM contacts WHERE line_id=?', [id]],
     ['DELETE FROM messages WHERE line_id=?', [id]],
+    ['DELETE FROM threads WHERE line_id=?', [id]],
     ['DELETE FROM blasts WHERE line_id=?', [id]],
     ['DELETE FROM lines WHERE id=?', [id]],
   ]);
@@ -316,17 +315,17 @@ route('GET', '/api/lines/:id/stats', async (req, res, p) => { const u = await re
 // --- conversations ---
 route('GET', '/api/conversations', async (req, res, p, body, url) => {
   const u = await requireUser(req); const line = await lineFor(u, url.searchParams.get('lineId'));
-  const search = (url.searchParams.get('q') || '').trim().toLowerCase();
-  let out = await all(`
-    SELECT m.address_norm, m.address, m.body, m.direction, m.status, t.last_time msg_time, t.unread, t.total, c.name contact_name
-    FROM (SELECT address_norm, MAX(id) mid, MAX(msg_time) last_time, COUNT(*) total,
-                 SUM(CASE WHEN direction='in' AND is_read=0 THEN 1 ELSE 0 END) unread
-          FROM messages WHERE line_id=? GROUP BY address_norm) t
-    JOIN messages m ON m.id=t.mid
-    LEFT JOIN contacts c ON c.line_id=? AND c.phone_norm=t.address_norm
-    ORDER BY t.last_time DESC LIMIT 1000`, line.id, line.id);
-  if (search) out = out.filter((r) => (r.address || '').toLowerCase().includes(search) || (r.contact_name || '').toLowerCase().includes(search) || (r.body || '').toLowerCase().includes(search));
-  return out;
+  const search = (url.searchParams.get('q') || '').trim();
+  const cols = `t.address_norm, COALESCE(m.address, t.address) address, m.body, m.direction, m.status, t.last_time msg_time, t.unread, t.total, c.name contact_name`;
+  const from = `FROM threads t LEFT JOIN messages m ON m.id=t.last_id LEFT JOIN contacts c ON c.line_id=t.line_id AND c.phone_norm=t.address_norm`;
+  if (!search) {
+    // only the 100 most recent conversations: a handful of rows instead of the whole message history
+    return all(`SELECT ${cols} ${from} WHERE t.line_id=? ORDER BY t.last_time DESC LIMIT 100`, line.id);
+  }
+  const like = `%${search}%`;
+  const byText = (await all('SELECT DISTINCT address_norm FROM messages WHERE line_id=? AND body LIKE ? LIMIT 100', line.id, like)).map((r) => r.address_norm);
+  return all(`SELECT ${cols} ${from} WHERE t.line_id=? AND (t.address_norm LIKE ? OR t.address LIKE ? OR c.name LIKE ?${byText.length ? ` OR t.address_norm IN (${placeholders(byText)})` : ''})
+              ORDER BY t.last_time DESC LIMIT 100`, line.id, like, like, like, ...byText);
 });
 route('GET', '/api/conversations/:addr', async (req, res, p, body, url) => {
   const u = await requireUser(req); const line = await lineFor(u, url.searchParams.get('lineId'));
@@ -448,28 +447,36 @@ route('POST', '/api/blasts', async (req, res, p, body) => {
   }
   return { id: bid, total: recipients.length };
 });
-async function blastSummary(b) {
-  const counts = Object.fromEntries((await all('SELECT status, COUNT(*) c FROM messages WHERE blast_id=? GROUP BY status', b.id)).map((r) => [r.status, r.c]));
-  const replied = (await get(`SELECT COUNT(*) c FROM messages m WHERE m.blast_id=? AND EXISTS (SELECT 1 FROM messages r WHERE r.line_id=m.line_id AND r.direction='in' AND r.address_norm=m.address_norm AND r.msg_time>=COALESCE(m.sent_at,m.dispatched_at,m.created_at))`, b.id)).c;
-  return { ...b, counts, replied };
+function blastSummary(b) {
+  const counts = {};
+  for (const st of ['queued', 'sending', 'sent', 'delivered', 'failed', 'cancelled']) if (b['n_' + st]) counts[st] = b['n_' + st];
+  return { ...b, counts, replied: b.n_replied || 0 };
 }
 route('GET', '/api/blasts', async (req, res, p, body, url) => {
   const u = await requireUser(req); const line = await lineFor(u, url.searchParams.get('lineId'));
   const active = await all("SELECT id FROM blasts WHERE line_id=? AND status IN ('scheduled','sending')", line.id);
   for (const b of active) await refreshBlastStatus(b.id);
-  const out = []; for (const b of await all('SELECT * FROM blasts WHERE line_id=? ORDER BY id DESC LIMIT 200', line.id)) out.push(await blastSummary(b));
-  return out;
+  return (await all('SELECT * FROM blasts WHERE line_id=? ORDER BY id DESC LIMIT 200', line.id)).map(blastSummary);
 });
+const RECIPIENT_COLS = 'm.id, m.address, m.address_norm, m.contact_name, m.body, m.status, m.error, m.dispatched_at, m.sent_at, m.delivered_at, m.reply_body reply, m.reply_at';
 function blastRecipients(id) {
-  return all(`SELECT m.id, m.address, m.address_norm, m.contact_name, m.body, m.status, m.error, m.dispatched_at, m.sent_at, m.delivered_at,
-      (SELECT r.body FROM messages r WHERE r.line_id=m.line_id AND r.direction='in' AND r.address_norm=m.address_norm AND r.msg_time>=COALESCE(m.sent_at,m.dispatched_at,m.created_at) ORDER BY r.msg_time LIMIT 1) reply,
-      (SELECT r.msg_time FROM messages r WHERE r.line_id=m.line_id AND r.direction='in' AND r.address_norm=m.address_norm AND r.msg_time>=COALESCE(m.sent_at,m.dispatched_at,m.created_at) ORDER BY r.msg_time LIMIT 1) reply_at
-    FROM messages m WHERE m.blast_id=? ORDER BY m.id`, id);
+  return all(`SELECT ${RECIPIENT_COLS} FROM messages m WHERE m.blast_id=? ORDER BY m.id`, id);
+}
+const PAGE_SIZE = 100;
+async function blastRecipientsPage(id, status, page) {
+  const offset = Math.max(0, page) * PAGE_SIZE;
+  let rows;
+  if (status === 'replied') rows = await all(`SELECT ${RECIPIENT_COLS} FROM messages m WHERE m.blast_id=? AND m.reply_at IS NOT NULL ORDER BY m.id LIMIT ? OFFSET ?`, id, PAGE_SIZE + 1, offset);
+  else if (status) rows = await all(`SELECT ${RECIPIENT_COLS} FROM messages m WHERE m.blast_id=? AND m.status=? ORDER BY m.id LIMIT ? OFFSET ?`, id, status, PAGE_SIZE + 1, offset);
+  else rows = await all(`SELECT ${RECIPIENT_COLS} FROM messages m WHERE m.blast_id=? ORDER BY m.id LIMIT ? OFFSET ?`, id, PAGE_SIZE + 1, offset);
+  return { recipients: rows.slice(0, PAGE_SIZE), hasMore: rows.length > PAGE_SIZE, page: Math.max(0, page), pageSize: PAGE_SIZE };
 }
 async function getBlast(u, id) { const b = await get('SELECT * FROM blasts WHERE id=?', id); if (!b) throw new HttpError(404, 'Blast not found'); await lineFor(u, b.line_id); return b; }
 route('GET', '/api/blasts/:id', async (req, res, p) => {
   const u = await requireUser(req); const b = await getBlast(u, p.id); await refreshBlastStatus(b.id);
-  return { ...(await blastSummary(await get('SELECT * FROM blasts WHERE id=?', b.id))), recipients: await blastRecipients(b.id) };
+  const url = new URL(req.url, 'http://localhost');
+  const page = await blastRecipientsPage(b.id, url.searchParams.get('status') || '', Number(url.searchParams.get('page') || 0));
+  return { ...blastSummary(await get('SELECT * FROM blasts WHERE id=?', b.id)), ...page };
 });
 route('POST', '/api/blasts/:id/:action', async (req, res, p) => {
   const u = await requireUser(req); const b = await getBlast(u, p.id);
@@ -505,24 +512,32 @@ route('POST', '/api/device/poll', async (req) => {
     for (const b of new Set(stuck.map((m) => m.blast_id).filter(Boolean))) await refreshBlastStatus(b);
   }
 
-  const out = []; let busy = false; const today = startOfToday();
+  const out = []; let busy = false; const day = todayKey();
   for (const line of await all('SELECT * FROM lines WHERE device_id=? AND paused=0', d.id)) {
-    const sentToday = (await get("SELECT COUNT(*) c FROM messages WHERE line_id=? AND direction='out' AND dispatched_at>=?", line.id, today)).c;
-    if (sentToday >= line.daily_cap) continue;
+    if (sentToday(line) >= line.daily_cap) continue;
     // 1) one-to-one replies typed on the website go first and skip the blast delay
     let m = await get("SELECT * FROM messages WHERE line_id=? AND status='queued' AND blast_id IS NULL AND (scheduled_at IS NULL OR scheduled_at<=?) ORDER BY id LIMIT 1", line.id, t);
-    // 2) blast messages, respecting the per-line delay
+    let isBlast = false;
+    // 2) blast messages, respecting the per-line delay (looked up per active blast: one row each)
     if (!m) {
       const delayOk = !line.last_dispatch_at || t - line.last_dispatch_at >= line.delay_sec * 1000;
-      const next = await get(`SELECT m.* FROM messages m JOIN blasts b ON b.id=m.blast_id WHERE m.line_id=? AND m.status='queued' AND b.status IN ('scheduled','sending')
-             AND (m.scheduled_at IS NULL OR m.scheduled_at<=?) ORDER BY m.id LIMIT 1`, line.id, t);
-      if (next) busy = true;
-      if (next && delayOk) { m = next; await run('UPDATE lines SET last_dispatch_at=? WHERE id=?', t, line.id); }
+      const blasts = await all("SELECT id FROM blasts WHERE line_id=? AND status IN ('scheduled','sending') AND n_queued>0 AND (scheduled_at IS NULL OR scheduled_at<=?) ORDER BY id", line.id, t);
+      for (const b of blasts) {
+        const next = await get("SELECT * FROM messages WHERE blast_id=? AND status='queued' AND (scheduled_at IS NULL OR scheduled_at<=?) ORDER BY id LIMIT 1", b.id, t);
+        if (!next) continue;
+        busy = true;
+        if (delayOk) { m = next; isBlast = true; }
+        break;
+      }
     }
     if (!m) continue;
     busy = true;
-    await run("UPDATE messages SET status='sending', dispatched_at=?, msg_time=?, device_id=?, sub_id=? WHERE id=?", t, t, d.id, line.sub_id, m.id);
-    if (m.blast_id) await run("UPDATE blasts SET status='sending' WHERE id=? AND status='scheduled'", m.blast_id);
+    const stmts = [
+      ["UPDATE messages SET status='sending', dispatched_at=?, msg_time=?, device_id=?, sub_id=? WHERE id=? AND status='queued'", [t, t, d.id, line.sub_id, m.id]],
+      [`UPDATE lines SET sent_day_n=CASE WHEN sent_day=? THEN sent_day_n+1 ELSE 1 END, sent_day=?${isBlast ? ', last_dispatch_at=?' : ''} WHERE id=?`, isBlast ? [day, day, t, line.id] : [day, day, line.id]],
+    ];
+    if (m.blast_id) stmts.push(["UPDATE blasts SET status='sending' WHERE id=? AND status='scheduled'", [m.blast_id]]);
+    await batch(stmts);
     out.push({ id: m.id, to: m.address, body: m.body, subId: line.sub_id });
   }
   return { messages: out, resync: !!d.resync_requested, nextPollMs: busy ? POLL_BUSY_MS : POLL_IDLE_MS };
@@ -534,8 +549,12 @@ route('POST', '/api/device/status', async (req, res, p, body) => {
   if (!m) return { ok: false };
   const t = now();
   if (body.event === 'sent') {
-    if (!body.ok) await run("UPDATE messages SET status='failed', error=? WHERE id=?", body.error || 'Send failed', m.id);
-    else if (m.status !== 'failed') {
+    if (!body.ok) {
+      const stmts = [["UPDATE messages SET status='failed', error=? WHERE id=?", [body.error || 'Send failed', m.id]]];
+      // it never left the phone, so it shouldn't use up today's limit
+      if (m.status !== 'failed' && m.dispatched_at && m.dispatched_at >= startOfToday()) stmts.push(['UPDATE lines SET sent_day_n=MAX(0, sent_day_n-1) WHERE id=? AND sent_day=?', [m.line_id, todayKey()]]);
+      await batch(stmts);
+    } else if (m.status !== 'failed') {
       const parts = Number(body.parts || 1); const ok = m.parts_ok + 1;
       if (ok >= parts) await run("UPDATE messages SET status=CASE WHEN status='delivered' THEN status ELSE 'sent' END, parts_ok=?, parts_total=?, sent_at=?, msg_time=? WHERE id=?", ok, parts, t, t, m.id);
       else await run('UPDATE messages SET parts_ok=?, parts_total=? WHERE id=?', ok, parts, m.id);
@@ -586,6 +605,9 @@ route('POST', '/api/device/sync', async (req, res, p, body) => {
       } else if (type === 1) {
         stmts.push([`INSERT OR IGNORE INTO messages(line_id,device_id,sub_id,direction,address,address_norm,body,status,source,android_id,msg_time,is_read,created_at)
            VALUES(?,?,?,'in',?,?,?,'received','phone',?,?,?,?)`, [lineId, d.id, subId, s.address, an, text, aid, date, s.read ? 1 : 0, now()]]);
+        // remember it as the reply to any earlier blast text to this number (for the blast report)
+        if (lineId) stmts.push([`UPDATE messages SET reply_body=?, reply_at=? WHERE line_id=? AND address_norm=? AND direction='out' AND blast_id IS NOT NULL
+           AND reply_at IS NULL AND COALESCE(sent_at,dispatched_at,created_at)<=?`, [text, date, lineId, an, date]]);
       } else continue;
       stored++;
     }
